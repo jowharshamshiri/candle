@@ -1,4 +1,6 @@
-mod ptx {
+/// Each kernel module as a fatbin: machine code and PTX for the architectures
+/// `CMAKE_CUDA_ARCHITECTURES` named when the crate was built (see `build.rs`).
+mod fatbin {
     include!(concat!(env!("OUT_DIR"), "/ptx.rs"));
 }
 
@@ -34,7 +36,7 @@ pub const ALL_IDS: [Id; 11] = [
 
 pub struct Module {
     index: usize,
-    ptx: &'static str,
+    image: &'static [u8],
 }
 
 impl Module {
@@ -42,8 +44,9 @@ impl Module {
         self.index
     }
 
-    pub fn ptx(&self) -> &'static str {
-        self.ptx
+    /// The module's fatbin, as `cuModuleLoadData` takes it.
+    pub fn image(&self) -> &'static [u8] {
+        self.image
     }
 }
 
@@ -62,7 +65,7 @@ macro_rules! mdl {
     ($cst:ident, $id:ident) => {
         pub const $cst: Module = Module {
             index: module_index(Id::$id),
-            ptx: ptx::$cst,
+            image: fatbin::$cst,
         };
     };
 }
@@ -80,3 +83,62 @@ mdl!(TERNARY, Ternary);
 mdl!(UNARY, Unary);
 
 pub mod ffi;
+
+#[cfg(test)]
+#[path = "../build/architectures.rs"]
+mod architectures;
+
+#[cfg(test)]
+mod tests {
+    use super::architectures::{parse, Architecture};
+
+    #[test]
+    fn each_entry_kind_becomes_its_gencode() {
+        let parsed = parse("61-virtual;86-real;90").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Architecture {
+                    number: 61,
+                    real: false,
+                    virtual_: true
+                },
+                Architecture {
+                    number: 86,
+                    real: true,
+                    virtual_: false
+                },
+                Architecture {
+                    number: 90,
+                    real: true,
+                    virtual_: true
+                },
+            ]
+        );
+        let gencodes: Vec<String> = parsed.iter().map(|a| a.gencode()).collect();
+        assert_eq!(
+            gencodes,
+            vec![
+                "-gencode=arch=compute_61,code=compute_61",
+                "-gencode=arch=compute_86,code=sm_86",
+                "-gencode=arch=compute_90,code=[sm_90,compute_90]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_that_names_no_explicit_architecture_is_refused() {
+        for value in [
+            "",
+            "native",
+            "all",
+            "all-major",
+            "86;",
+            "86-sass",
+            "sm_86",
+            "86;86-real",
+        ] {
+            assert!(parse(value).is_err(), "{value:?} was taken");
+        }
+    }
+}
