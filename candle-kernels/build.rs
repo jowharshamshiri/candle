@@ -149,10 +149,51 @@ fn main() {
 
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-lib=moe");
+    // The MoE library calls the CUDA runtime, so the program links it. Its
+    // folder is the toolkit's own: cudarc names no library folder when it
+    // loads the CUDA libraries at run time.
+    for dir in cuda_library_dirs() {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
     if !msvc {
         println!("cargo:rustc-link-lib=stdc++");
     }
+}
+
+/// The CUDA toolkit's library folders: under the root a `CUDA_HOME`, `CUDA_PATH`,
+/// `CUDA_ROOT` or `CUDA_TOOLKIT_ROOT_DIR` names, or else the folder above the
+/// `nvcc` on `PATH`, those of `lib64`, `lib` and `lib/x64` that exist.
+fn cuda_library_dirs() -> Vec<PathBuf> {
+    const ROOTS: [&str; 4] = [
+        "CUDA_HOME",
+        "CUDA_PATH",
+        "CUDA_ROOT",
+        "CUDA_TOOLKIT_ROOT_DIR",
+    ];
+    for variable in ROOTS {
+        println!("cargo::rerun-if-env-changed={variable}");
+    }
+    let mut roots: Vec<PathBuf> = ROOTS
+        .iter()
+        .filter_map(|v| env::var_os(v))
+        .map(PathBuf::from)
+        .collect();
+    if roots.is_empty() {
+        let nvcc = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
+        if let Some(bin) = env::var_os("PATH")
+            .iter()
+            .flat_map(env::split_paths)
+            .find(|dir| dir.join(nvcc).is_file())
+        {
+            roots.extend(bin.parent().map(Path::to_path_buf));
+        }
+    }
+    roots
+        .iter()
+        .flat_map(|root| ["lib64", "lib", "lib/x64"].map(|sub| root.join(sub)))
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 /// Run the nvcc invocations, at most `jobs` at a time, failing on the first
