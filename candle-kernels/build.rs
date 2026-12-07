@@ -5,7 +5,10 @@
 //! entry and PTX for every `-virtual` one, which the driver loads as a whole
 //! and picks from: the machine code of the device's architecture where there
 //! is one, otherwise the newest PTX the device can compile. The MoE kernels are
-//! compiled into `libmoe.a` for the same list.
+//! compiled into `libmoe.a`: the GGUF one for the same list, and the two that
+//! multiply with tensor cores (`moe_wmma*.cu`) for the entries of compute
+//! capability 8.0 and newer, the oldest they compile for
+//! ([`architectures::moe_wmma`]).
 
 use std::env;
 use std::fs;
@@ -31,10 +34,12 @@ const MODULES: [&str; 11] = [
     "unary",
 ];
 
-const MOE: [&str; 3] = [
-    "src/moe/moe_gguf.cu",
-    "src/moe/moe_wmma.cu",
-    "src/moe/moe_wmma_gguf.cu",
+/// The MoE kernels, each with whether it multiplies with tensor cores (and so
+/// is compiled only for the architectures that have them).
+const MOE: [(&str, bool); 3] = [
+    ("src/moe/moe_gguf.cu", false),
+    ("src/moe/moe_wmma.cu", true),
+    ("src/moe/moe_wmma_gguf.cu", true),
 ];
 
 fn main() {
@@ -62,6 +67,11 @@ fn main() {
     });
     let architectures = architectures::parse(&declared).unwrap_or_else(|e| panic!("{e}"));
     let gencodes: Vec<String> = architectures.iter().map(|a| a.gencode()).collect();
+    let wmma_gencodes: Vec<String> = architectures::moe_wmma(&architectures)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .iter()
+        .map(|a| a.gencode())
+        .collect();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let msvc = env::var("TARGET").expect("TARGET").contains("msvc");
@@ -71,9 +81,9 @@ fn main() {
         .filter(|&n| n > 0)
         .unwrap_or(1);
 
-    let common = |command: &mut Command| {
+    let common = |command: &mut Command, gencodes: &[String]| {
         command
-            .args(&gencodes)
+            .args(gencodes)
             .args(["--default-stream", "per-thread"])
             .arg("--expt-relaxed-constexpr")
             .arg("-std=c++17")
@@ -95,7 +105,7 @@ fn main() {
         .map(|(name, fatbin)| {
             let mut command = Command::new("nvcc");
             command.arg("--fatbin");
-            common(&mut command);
+            common(&mut command, &gencodes);
             command.arg("-o").arg(fatbin).arg(format!("src/{name}.cu"));
             (PathBuf::from(format!("src/{name}.cu")), command)
         })
@@ -115,7 +125,7 @@ fn main() {
     // The MoE kernels, as a static library called through FFI.
     let objects: Vec<PathBuf> = MOE
         .iter()
-        .map(|source| {
+        .map(|(source, _)| {
             let stem = Path::new(source)
                 .file_stem()
                 .expect("a file name")
@@ -126,10 +136,10 @@ fn main() {
     let jobs_list: Vec<(PathBuf, Command)> = MOE
         .iter()
         .zip(&objects)
-        .map(|(source, object)| {
+        .map(|((source, wmma), object)| {
             let mut command = Command::new("nvcc");
             command.arg("-c");
-            common(&mut command);
+            common(&mut command, if *wmma { &wmma_gencodes } else { &gencodes });
             if msvc {
                 command.arg("-D_USE_MATH_DEFINES");
             } else {

@@ -5,6 +5,55 @@ use candle::cuda_backend::kernels::ffi;
 use candle::quantized::{self, QTensor};
 use candle::{Result, Tensor};
 
+/// Why the MoE matrix kernels (`moe_gemm` and the prefill of `moe_gemm_gguf`)
+/// cannot run on a GPU of `compute_capability`, if they cannot: they multiply
+/// with f16 and bf16 tensor cores and are compiled only for GPUs of
+/// [`MOE_WMMA_MINIMUM_COMPUTE_CAPABILITY`](candle::cuda_backend::kernels::MOE_WMMA_MINIMUM_COMPUTE_CAPABILITY)
+/// or newer, so on an older one there is no code to launch.
+#[cfg(feature = "cuda")]
+fn moe_wmma_refusal(compute_capability: (i32, i32)) -> Option<String> {
+    let minimum = candle::cuda_backend::kernels::MOE_WMMA_MINIMUM_COMPUTE_CAPABILITY;
+    (compute_capability < minimum).then(|| {
+        format!(
+            "the MoE matrix kernels multiply with f16 and bf16 tensor cores, which need a GPU of \
+             compute capability {}.{} or newer; this GPU is {}.{}",
+            minimum.0, minimum.1, compute_capability.0, compute_capability.1
+        )
+    })
+}
+
+/// Refuse the MoE matrix kernels on `dev` where [`moe_wmma_refusal`] says so,
+/// before anything is launched.
+#[cfg(feature = "cuda")]
+fn require_moe_wmma(dev: &candle::cuda_backend::CudaDevice) -> Result<()> {
+    let compute_capability = dev
+        .cuda_stream()
+        .context()
+        .compute_capability()
+        .map_err(|e| candle::Error::Msg(format!("reading the GPU's compute capability: {e:?}")))?;
+    match moe_wmma_refusal(compute_capability) {
+        Some(why) => candle::bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::moe_wmma_refusal;
+
+    #[test]
+    fn the_moe_matrix_kernels_are_refused_below_compute_capability_8_0() {
+        for older in [(6, 1), (7, 0), (7, 5)] {
+            let why = moe_wmma_refusal(older).unwrap_or_else(|| panic!("{older:?} was let through"));
+            assert!(why.contains("8.0 or newer"), "{why}");
+            assert!(why.contains(&format!("this GPU is {}.{}", older.0, older.1)), "{why}");
+        }
+        for able in [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
+            assert_eq!(moe_wmma_refusal(able), None, "{able:?}");
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub fn moe_gemm(
     input: &Tensor,
@@ -42,6 +91,7 @@ pub fn moe_gemm(
             size_k
         );
         let dev = input.device().as_cuda_device()?;
+        require_moe_wmma(dev)?;
         let data_type = match input.dtype() {
             DType::F16 => 0,
             DType::BF16 => 1,
@@ -253,6 +303,8 @@ pub fn moe_gemm_gguf(
         assert!(size_k % 8 == 0, "size_k must divisible by 8");
         unsafe {
             if is_prefill {
+                // The prefill kernel multiplies with tensor cores.
+                require_moe_wmma(dev)?;
                 let input = input.to_dtype(dtype)?;
                 let (input, _) = input.storage_and_layout();
                 let (input_ptr, input_dtype) = match &*input {

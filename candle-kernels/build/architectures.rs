@@ -68,3 +68,32 @@ pub fn parse(value: &str) -> Result<Vec<Architecture>, String> {
     }
     Ok(architectures)
 }
+
+/// The oldest compute capability the MoE matrix kernels (`src/moe/moe_wmma.cu`
+/// and `src/moe/moe_wmma_gguf.cu`) run on, as `CMAKE_CUDA_ARCHITECTURES` numbers
+/// it. They multiply with tensor cores in f16 and in bf16, and tensor cores take
+/// bf16 from compute capability 8.0: below it those sources do not compile.
+pub const MOE_WMMA_MINIMUM: u32 = 80;
+
+/// The entries of `architectures` the MoE matrix kernels are compiled for:
+/// those of [`MOE_WMMA_MINIMUM`] or newer. Every other kernel is compiled for
+/// the whole list; a GPU below the minimum is refused these kernels when they
+/// are asked for (candle-nn's `moe`), never handed a kernel that is not there.
+/// A list with no such entry is refused, since the MoE matrix kernels would
+/// then run on none of the GPUs it names.
+pub fn moe_wmma(architectures: &[Architecture]) -> Result<Vec<Architecture>, String> {
+    let kept: Vec<Architecture> = architectures
+        .iter()
+        .copied()
+        .filter(|a| a.number >= MOE_WMMA_MINIMUM)
+        .collect();
+    if kept.is_empty() {
+        return Err(format!(
+            "CMAKE_CUDA_ARCHITECTURES names no compute capability of {}.{} or newer, which the MoE \
+             matrix kernels need (bf16 tensor cores): name at least one, such as 80-real",
+            MOE_WMMA_MINIMUM / 10,
+            MOE_WMMA_MINIMUM % 10
+        ));
+    }
+    Ok(kept)
+}

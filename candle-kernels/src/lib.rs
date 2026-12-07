@@ -84,13 +84,36 @@ mdl!(UNARY, Unary);
 
 pub mod ffi;
 
-#[cfg(test)]
+// The build script's reading of `CMAKE_CUDA_ARCHITECTURES`, shared so that the
+// minimum below is the one the MoE matrix kernels were compiled for.
+#[allow(dead_code)]
 #[path = "../build/architectures.rs"]
 mod architectures;
 
+/// The oldest compute capability, as (major, minor), the MoE matrix kernels
+/// behind [`ffi::moe_gemm_wmma`] and [`ffi::moe_gemm_gguf_prefill`] are
+/// compiled for: they multiply with tensor cores in f16 and bf16. On an older
+/// GPU the library holds no code for them, and they must not be launched.
+pub const MOE_WMMA_MINIMUM_COMPUTE_CAPABILITY: (i32, i32) = (
+    (architectures::MOE_WMMA_MINIMUM / 10) as i32,
+    (architectures::MOE_WMMA_MINIMUM % 10) as i32,
+);
+
 #[cfg(test)]
 mod tests {
-    use super::architectures::{parse, Architecture};
+    use super::architectures::{moe_wmma, parse, Architecture};
+
+    #[test]
+    fn the_moe_matrix_kernels_are_compiled_for_the_entries_with_bf16_tensor_cores() {
+        let declared = parse("61-virtual;70-virtual;75-real;80-real;86-real;89-real;90;120").unwrap();
+        let numbers: Vec<u32> = moe_wmma(&declared).unwrap().iter().map(|a| a.number).collect();
+        assert_eq!(numbers, vec![80, 86, 89, 90, 120]);
+        let kept = moe_wmma(&parse("75-real;90").unwrap()).unwrap();
+        assert_eq!(kept, vec![Architecture { number: 90, real: true, virtual_: true }]);
+        let refused = moe_wmma(&parse("61-virtual;70-virtual;75-real").unwrap()).unwrap_err();
+        assert!(refused.contains("8.0"), "{refused}");
+        assert_eq!(super::MOE_WMMA_MINIMUM_COMPUTE_CAPABILITY, (8, 0));
+    }
 
     #[test]
     fn each_entry_kind_becomes_its_gencode() {
